@@ -6,11 +6,13 @@ from aiogram.types import (
     CallbackQuery,
 )
 from aiogram.filters import Command
-from config import TOKEN
 import asyncio
 import json
 import sys
 from pathlib import Path
+import os
+
+
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).parent
@@ -19,6 +21,7 @@ else:
 
 STATE_FILE = BASE_DIR / "state.json"
 
+TOKEN = os.getenv("TOKEN")
 bot = Bot(TOKEN)
 dp = Dispatcher()
 current_user_id = None
