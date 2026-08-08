@@ -70,11 +70,10 @@ async def bank_reminder(message: Message):
         reply_markup=exit_keyboard,
     )
 
-    # Ещё через 15 минут (то есть через 30 минут с момента входа)
+    # Первое личное напоминание через 30 минут с момента входа
     await asyncio.sleep(15 * 60)
 
-    # Проверяем, что человек всё ещё в банке
-    if current_user_id is not None:
+    while current_user_id is not None:
         try:
             await bot.send_message(
                 current_user_id,
@@ -83,6 +82,9 @@ async def bank_reminder(message: Message):
             )
         except Exception as e:
             print(f"Не вдалося надіслати повідомлення в особисті: {e}")
+
+        # Следующее напоминание через 30 минут
+        await asyncio.sleep(30 * 60)
 
 
 @dp.message(Command("start"))
