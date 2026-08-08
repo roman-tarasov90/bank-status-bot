@@ -11,7 +11,6 @@ import json
 import sys
 from pathlib import Path
 import os
-import time
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).parent
@@ -26,7 +25,6 @@ dp = Dispatcher()
 current_user_id = None
 current_user_name = None
 reminder_task = None
-entered_at = None
 enter_button = InlineKeyboardButton(
     text="🟢 Увійти в банк",
     callback_data="enter",
@@ -43,7 +41,6 @@ def save_state():
     data = {
         "current_user_id": current_user_id,
         "current_user_name": current_user_name,
-        "entered_at": entered_at,
     }
 
     with open(STATE_FILE, "w", encoding="utf-8") as file:
@@ -51,7 +48,7 @@ def save_state():
 
 
 def load_state():
-    global current_user_id, current_user_name, entered_at
+    global current_user_id, current_user_name
 
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as file:
@@ -59,13 +56,13 @@ def load_state():
 
         current_user_id = data.get("current_user_id")
         current_user_name = data.get("current_user_name")
-        entered_at = data.get("entered_at")
 
     except FileNotFoundError:
         pass
 
 
 async def bank_reminder(message: Message):
+    # Через 15 минут меняем сообщение в группе
     await asyncio.sleep(15 * 60)
 
     await message.edit_text(
@@ -73,25 +70,19 @@ async def bank_reminder(message: Message):
         reply_markup=exit_keyboard,
     )
 
+    # Ещё через 15 минут (то есть через 30 минут с момента входа)
+    await asyncio.sleep(15 * 60)
 
-async def restore_reminder():
-    global reminder_task
-
-    if current_user_id is None or entered_at is None:
-        return
-
-    passed = time.time() - entered_at
-
-    if passed >= 15 * 60:
-        print(f"⚠️ {current_user_name} находится в банке более 15 минут.")
-    else:
-        wait = 15 * 60 - passed
-
-        async def delayed():
-            await asyncio.sleep(wait)
-            print(f"⚠️ {current_user_name} находится в банке более 15 минут.")
-
-        reminder_task = asyncio.create_task(delayed())
+    # Проверяем, что человек всё ещё в банке
+    if current_user_id is not None:
+        try:
+            await bot.send_message(
+                current_user_id,
+                "⏰ Ти знаходишся в банку вже понад 30 хвилин.\n"
+                "Не забудь перевірити, чи не потрібно вийти з банку.",
+            )
+        except Exception as e:
+            print(f"Не вдалося надіслати повідомлення в особисті: {e}")
 
 
 @dp.message(Command("start"))
@@ -104,12 +95,11 @@ async def start(message: Message):
 
 @dp.callback_query(F.data == "enter")
 async def enter(callback: CallbackQuery):
-    global current_user_id, current_user_name, entered_at, reminder_task
+    global current_user_id, current_user_name, reminder_task
 
     if current_user_id is None:
         current_user_id = callback.from_user.id
         current_user_name = callback.from_user.full_name
-        entered_at = time.time()
 
         save_state()
 
@@ -129,7 +119,7 @@ async def enter(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "exit")
 async def exit(callback: CallbackQuery):
-    global current_user_id, current_user_name, entered_at, reminder_task
+    global current_user_id, current_user_name, reminder_task
 
     if callback.from_user.id == current_user_id:
         await callback.message.edit_text(
@@ -139,7 +129,6 @@ async def exit(callback: CallbackQuery):
 
         current_user_id = None
         current_user_name = None
-        entered_at = None
 
         save_state()
 
@@ -155,7 +144,7 @@ async def exit(callback: CallbackQuery):
 
 @dp.message(Command("reset"))
 async def reset(message: Message):
-    global current_user_id, current_user_name, entered_at, reminder_task
+    global current_user_id, current_user_name, reminder_task
 
     if reminder_task is not None:
         reminder_task.cancel()
@@ -163,7 +152,6 @@ async def reset(message: Message):
 
     current_user_id = None
     current_user_name = None
-    entered_at = None
 
     save_state()
 
@@ -175,7 +163,6 @@ async def reset(message: Message):
 
 async def main():
     load_state()
-    await restore_reminder()
     await dp.start_polling(bot)
 
 
