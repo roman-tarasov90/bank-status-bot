@@ -1,171 +1,208 @@
-from aiogram import Bot, Dispatcher, F
-from aiogram.types import (
-    Message,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    CallbackQuery,
-)
-from aiogram.filters import Command
 import asyncio
 import json
-import sys
-from pathlib import Path
+import logging
 import os
+import sys
+import time
+from pathlib import Path
 
-if getattr(sys, "frozen", False):
-    BASE_DIR = Path(sys.executable).parent
-else:
-    BASE_DIR = Path(__file__).parent
+from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 STATE_FILE = BASE_DIR / "state.json"
-
-TOKEN = os.getenv("TOKEN")
-bot = Bot(TOKEN)
+logger = logging.getLogger(__name__)
+bot = Bot(os.environ["TOKEN"])
 dp = Dispatcher()
+state_lock = asyncio.Lock()
 current_user_id = None
 current_user_name = None
+entered_at = None
+status_message = None
+status_dirty = False
+retry_at = 0
 reminder_task = None
-enter_button = InlineKeyboardButton(
-    text="🟢 Увійти в банк",
-    callback_data="enter",
-)
-exit_button = InlineKeyboardButton(
-    text="🔴 Вийти з банку",
-    callback_data="exit",
-)
-enter_keyboard = InlineKeyboardMarkup(inline_keyboard=[[enter_button]])
-exit_keyboard = InlineKeyboardMarkup(inline_keyboard=[[exit_button]])
+enter_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+    InlineKeyboardButton(text="🟢 Увійти в банк", callback_data="enter")
+]])
+exit_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+    InlineKeyboardButton(text="🔴 Вийти з банку", callback_data="exit")
+]])
 
 
 def save_state():
     data = {
         "current_user_id": current_user_id,
         "current_user_name": current_user_name,
+        "entered_at": entered_at,
+        "status_message": status_message,
     }
-
-    with open(STATE_FILE, "w", encoding="utf-8") as file:
-        json.dump(data, file, ensure_ascii=False)
+    temporary = STATE_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(STATE_FILE)
 
 
 def load_state():
-    global current_user_id, current_user_name
-
+    global current_user_id, current_user_name, entered_at, status_message, status_dirty
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
-
-        current_user_id = data.get("current_user_id")
-        current_user_name = data.get("current_user_name")
-
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        pass
+        return
+    current_user_id = data.get("current_user_id")
+    current_user_name = data.get("current_user_name")
+    entered_at = data.get("entered_at")
+    status_message = data.get("status_message")
+    status_dirty = status_message is not None
 
 
-async def bank_reminder(message: Message):
-    # Через 15 минут меняем сообщение в группе
-    await asyncio.sleep(15 * 60)
+def status_content():
+    if current_user_id is None:
+        return "🟢 Банк вільний", enter_keyboard
+    if entered_at is not None and time.time() - entered_at >= 15 * 60:
+        return f"⏰ У банку понад 15 хвилин: {current_user_name}", exit_keyboard
+    return f"🔴 У банку: {current_user_name}", exit_keyboard
 
-    await message.edit_text(
-        f"⏰ У банку понад 15 хвилин: {current_user_name}",
-        reply_markup=exit_keyboard,
-    )
 
-    # Первое личное напоминание через 30 минут с момента входа
-    await asyncio.sleep(15 * 60)
+async def sync_status():
+    """Called with state_lock held, including during background retries."""
+    global status_dirty, retry_at
+    if status_message is None or time.time() < retry_at:
+        return
+    text, keyboard = status_content()
+    try:
+        await bot.edit_message_text(
+            chat_id=status_message[0], message_id=status_message[1],
+            text=text, reply_markup=keyboard,
+        )
+    except TelegramRetryAfter as error:
+        status_dirty = True
+        retry_at = time.time() + error.retry_after
+        logger.warning("Status update rate limited; will retry")
+        return
+    except (TelegramNetworkError, TelegramServerError):
+        status_dirty = True
+        retry_at = time.time() + 5
+        logger.warning("Status update failed; will retry", exc_info=True)
+        return
+    except TelegramBadRequest as error:
+        # A timed-out request may already have updated the Telegram message.
+        if "message is not modified" not in error.message.lower():
+            raise
+    status_dirty = False
+    retry_at = 0
 
-    while current_user_id is not None:
+
+async def reconcile_status():
+    while True:
+        await asyncio.sleep(5)
+        async with state_lock:
+            if status_dirty:
+                try:
+                    await sync_status()
+                except Exception:
+                    logger.exception("Could not reconcile bank status")
+
+
+async def bank_reminder(user_id, started_at):
+    global status_dirty
+    await asyncio.sleep(max(0, started_at + 15 * 60 - time.time()))
+    async with state_lock:
+        status_dirty = True
+    await asyncio.sleep(max(0, started_at + 30 * 60 - time.time()))
+    while current_user_id == user_id:
         try:
             await bot.send_message(
-                current_user_id,
+                user_id,
                 "⏰ Ти знаходишся в банку вже понад 30 хвилин.\n"
                 "Не забудь перевірити, чи не потрібно вийти з банку.",
             )
-        except Exception as e:
-            print(f"Не вдалося надіслати повідомлення в особисті: {e}")
-
-        # Следующее напоминание через 30 минут
+        except Exception:
+            logger.exception("Could not send personal bank reminder")
         await asyncio.sleep(30 * 60)
 
 
-@dp.message(Command("start"))
-async def start(message: Message):
-    await message.answer(
-        "Привіт! Я бот обліку банку.",
-        reply_markup=enter_keyboard,
-    )
-
-
-@dp.callback_query(F.data == "enter")
-async def enter(callback: CallbackQuery):
-    global current_user_id, current_user_name, reminder_task
-
-    if current_user_id is None:
-        current_user_id = callback.from_user.id
-        current_user_name = callback.from_user.full_name
-
-        save_state()
-
-        await callback.message.edit_text(
-            f"🔴 У банку: {callback.from_user.full_name}",
-            reply_markup=exit_keyboard,
-        )
-
-        reminder_task = asyncio.create_task(bank_reminder(callback.message))
-
-    else:
-        await callback.answer(
-            f"🔴 Банк вже зайнятий. Зараз у банку: {current_user_name}",
-            show_alert=True,
-        )
-
-
-@dp.callback_query(F.data == "exit")
-async def exit(callback: CallbackQuery):
-    global current_user_id, current_user_name, reminder_task
-
-    if callback.from_user.id == current_user_id:
-        await callback.message.edit_text(
-            "🟢 Банк вільний",
-            reply_markup=enter_keyboard,
-        )
-
-        current_user_id = None
-        current_user_name = None
-
-        save_state()
-
-        if reminder_task is not None:
-            reminder_task.cancel()
-            reminder_task = None
-    else:
-        await callback.answer(
-            "❌ Ви не можете вийти з банку замість іншого користувача.",
-            show_alert=True,
-        )
-
-
-@dp.message(Command("reset"))
-async def reset(message: Message):
-    global current_user_id, current_user_name, reminder_task
-
+def stop_reminder():
+    global reminder_task
     if reminder_task is not None:
         reminder_task.cancel()
         reminder_task = None
 
-    current_user_id = None
-    current_user_name = None
 
-    save_state()
+@dp.message(Command("start"))
+async def start(message: Message):
+    async with state_lock:
+        text, keyboard = status_content()
+        await message.answer(text, reply_markup=keyboard)
 
-    await message.answer(
-        "🟢 Банк вільний",
-        reply_markup=enter_keyboard,
-    )
+
+@dp.callback_query(F.data.in_({"enter", "exit"}))
+async def change_status(callback: CallbackQuery):
+    global current_user_id, current_user_name, entered_at
+    global status_message, status_dirty, reminder_task
+    async with state_lock:
+        # Also learns the existing pinned message for state files from older versions.
+        status_message = [callback.message.chat.id, callback.message.message_id]
+        status_dirty = True
+        alert = None
+        if callback.data == "enter":
+            if current_user_id is None:
+                current_user_id = callback.from_user.id
+                current_user_name = callback.from_user.full_name
+                entered_at = time.time()
+                stop_reminder()
+                reminder_task = asyncio.create_task(bank_reminder(current_user_id, entered_at))
+            else:
+                alert = f"🔴 Банк вже зайнятий. Зараз у банку: {current_user_name}"
+        elif callback.from_user.id == current_user_id:
+            current_user_id = None
+            current_user_name = None
+            entered_at = None
+            stop_reminder()
+        elif current_user_id is not None:
+            alert = "❌ Ви не можете вийти з банку замість іншого користувача."
+        save_state()
+        await sync_status()
+        await callback.answer(text=alert, show_alert=alert is not None)
+
+
+@dp.message(Command("reset"))
+async def reset(message: Message):
+    global current_user_id, current_user_name, entered_at, status_dirty
+    async with state_lock:
+        stop_reminder()
+        current_user_id = None
+        current_user_name = None
+        entered_at = None
+        status_dirty = True
+        save_state()
+        await sync_status()
+        await message.answer("🟢 Банк вільний", reply_markup=enter_keyboard)
 
 
 async def main():
+    global reminder_task
     load_state()
-    await dp.start_polling(bot)
+    if current_user_id is not None:
+        reminder_task = asyncio.create_task(bank_reminder(current_user_id, entered_at or time.time()))
+    reconciliation_task = asyncio.create_task(reconcile_status())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        reconciliation_task.cancel()
+        tasks = [reconciliation_task]
+        if reminder_task is not None:
+            tasks.append(reminder_task)
+        stop_reminder()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())
