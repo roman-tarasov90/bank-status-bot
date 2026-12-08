@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -17,7 +18,8 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
-STATE_FILE = BASE_DIR / "state.json"
+STATE_DIR = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or BASE_DIR)
+STATE_FILE = STATE_DIR / "state.json"
 logger = logging.getLogger(__name__)
 bot = Bot(os.environ["TOKEN"])
 dp = Dispatcher()
@@ -44,8 +46,12 @@ def save_state():
         "entered_at": entered_at,
         "status_message": status_message,
     }
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     temporary = STATE_FILE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False)
+        file.flush()
+        os.fsync(file.fileno())
     temporary.replace(STATE_FILE)
 
 
@@ -54,12 +60,20 @@ def load_state():
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return
+        legacy_file = BASE_DIR / "state.json"
+        if legacy_file == STATE_FILE or not legacy_file.exists():
+            save_state()
+            logger.info("Initialized bank state at %s", STATE_FILE)
+            return
+        data = json.loads(legacy_file.read_text(encoding="utf-8"))
     current_user_id = data.get("current_user_id")
     current_user_name = data.get("current_user_name")
     entered_at = data.get("entered_at")
     status_message = data.get("status_message")
     status_dirty = status_message is not None
+    save_state()
+    fingerprint = hashlib.sha256(STATE_FILE.read_bytes()).hexdigest()[:16]
+    logger.info("Loaded bank state from %s (sha256=%s)", STATE_FILE, fingerprint)
 
 
 def status_content():
